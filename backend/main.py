@@ -44,8 +44,8 @@ else:
     model = None
     print("⚠️ No Gemini API key found, using fallback mode")
 
-# SerpAPI configuration
-SERPAPI_KEY = os.getenv("SERPAPI_KEY", "")
+# SerpAPI configuration (support both env var names)
+SERPAPI_KEY = os.getenv("SERPAPI_API_KEY", "") or os.getenv("SERPAPI_KEY", "")
 
 # Initialize OpenSearch Vector DB (disabled for performance)
 # Uncomment when OpenSearch is running
@@ -437,6 +437,23 @@ def parse_question_enhanced(question: str, ticker: str, period: str, compare_tic
                     "dates": recent_divs.index.strftime("%Y-%m-%d").tolist(),
                     "dividends": recent_divs.tolist()
                 }
+
+        # If the model picked a type we don't serialize for single-ticker queries, or parsing
+        # yielded none with no payload, still return OHLCV so the Terminal tab always has a chart.
+        if (
+            not data_dict
+            and not hist.empty
+            and all(c in hist.columns for c in ("Open", "High", "Low", "Close", "Volume"))
+        ):
+            data_dict = {
+                "dates": hist.index.strftime("%Y-%m-%d").tolist(),
+                "open": hist["Open"].tolist(),
+                "high": hist["High"].tolist(),
+                "low": hist["Low"].tolist(),
+                "close": hist["Close"].tolist(),
+                "volume": hist["Volume"].tolist(),
+            }
+            chart_type = "candlestick"
         
         return {
             "answer": answer,
@@ -1170,6 +1187,403 @@ def get_history():
         return response.json()
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Error fetching history: {str(e)}")
+
+# ─────────────────────────────────────────────────────────────────────────────
+# FUNDAMENTALS + INVESTMENT THESIS ENDPOINTS
+# ─────────────────────────────────────────────────────────────────────────────
+
+def safe_num(val, default=None):
+    """Return val if it's a usable number, else default."""
+    if val is None:
+        return default
+    try:
+        f = float(val)
+        import math
+        if math.isnan(f) or math.isinf(f):
+            return default
+        return f
+    except Exception:
+        return default
+
+
+def extract_row(df, names, col_idx=0):
+    """Try a list of row-name aliases and return the first valid float found."""
+    if df is None or df.empty:
+        return None
+    for name in (names if isinstance(names, list) else [names]):
+        if name in df.index:
+            try:
+                val = df.loc[name].iloc[col_idx]
+                result = safe_num(val)
+                if result is not None:
+                    return result
+            except Exception:
+                pass
+    return None
+
+
+@app.get("/fundamentals/{ticker}")
+def get_fundamentals(ticker: str):
+    """Return comprehensive fundamental data for a ticker."""
+    ticker = ticker.upper().strip()
+    try:
+        stock = yf.Ticker(ticker)
+        info = stock.info or {}
+
+        # ── Financial statements ──────────────────────────────────────────────
+        try:
+            fin = stock.financials
+        except Exception:
+            fin = pd.DataFrame()
+        try:
+            bs = stock.balance_sheet
+        except Exception:
+            bs = pd.DataFrame()
+        try:
+            cf = stock.cashflow
+        except Exception:
+            cf = pd.DataFrame()
+
+        def i(key, default=None):
+            return safe_num(info.get(key), default)
+
+        # ── Key income statement items ────────────────────────────────────────
+        revenue = extract_row(fin, ["Total Revenue", "Revenue"])
+        net_income = extract_row(fin, ["Net Income", "Net Income Common Stockholders"])
+        gross_profit = extract_row(fin, ["Gross Profit"])
+        operating_income = extract_row(fin, ["Operating Income", "EBIT"])
+
+        # ── Balance sheet items ───────────────────────────────────────────────
+        total_assets = extract_row(bs, ["Total Assets"])
+        total_debt = extract_row(bs, ["Total Debt", "Long Term Debt"])
+        shareholders_equity = extract_row(bs, ["Total Stockholder Equity", "Stockholders Equity",
+                                               "Total Equity Gross Minority Interest"])
+        cash = extract_row(bs, ["Cash And Cash Equivalents", "Cash", "Cash And Short Term Investments"])
+
+        # ── Cash flow items ───────────────────────────────────────────────────
+        op_cashflow = extract_row(cf, ["Operating Cash Flow", "Total Cash From Operating Activities"])
+        capex = extract_row(cf, ["Capital Expenditure", "Capital Expenditures"])
+        free_cashflow_calc = None
+        if op_cashflow is not None and capex is not None:
+            free_cashflow_calc = op_cashflow + capex  # capex is usually negative in yfinance
+
+        # ── Pricing / market data ─────────────────────────────────────────────
+        current_price = i("currentPrice") or i("regularMarketPrice") or 0
+        if not current_price:
+            try:
+                hist_tmp = stock.history(period="2d")
+                if not hist_tmp.empty:
+                    current_price = float(hist_tmp["Close"].iloc[-1])
+            except Exception:
+                pass
+
+        prev_close = i("previousClose") or i("regularMarketPreviousClose") or current_price
+        price_change = current_price - prev_close if prev_close else 0
+        price_change_pct = (price_change / prev_close * 100) if prev_close else 0
+
+        market_cap = i("marketCap", 0)
+        enterprise_value = i("enterpriseValue", 0)
+
+        # ── Valuation ─────────────────────────────────────────────────────────
+        pe_ratio = i("trailingPE")
+        forward_pe = i("forwardPE")
+        pb_ratio = i("priceToBook")
+        ps_ratio = i("priceToSalesTrailing12Months")
+        ev_ebitda = i("enterpriseToEbitda")
+        peg_ratio = i("pegRatio")
+
+        # ── Profitability ─────────────────────────────────────────────────────
+        gross_margin = i("grossMargins", 0) * 100
+        op_margin = i("operatingMargins", 0) * 100
+        net_margin = i("profitMargins", 0) * 100
+        roe = i("returnOnEquity", 0) * 100
+        roa = i("returnOnAssets", 0) * 100
+
+        # ── Financial health ──────────────────────────────────────────────────
+        current_ratio = i("currentRatio")
+        quick_ratio = i("quickRatio")
+        debt_equity = i("debtToEquity")
+        fcf = i("freeCashflow") or free_cashflow_calc
+
+        # ── Growth ────────────────────────────────────────────────────────────
+        rev_growth = i("revenueGrowth", 0) * 100
+        earnings_growth = i("earningsGrowth", 0) * 100
+
+        # ── Analyst targets ───────────────────────────────────────────────────
+        target_mean = i("targetMeanPrice")
+        target_high = i("targetHighPrice")
+        target_low = i("targetLowPrice")
+        recommendation = info.get("recommendationKey", "N/A")
+        num_analysts = int(i("numberOfAnalystOpinions") or 0)
+
+        upside = None
+        if target_mean and current_price:
+            upside = (target_mean / current_price - 1) * 100
+
+        return {
+            "ticker": ticker,
+            "name": info.get("longName", ticker),
+            "short_name": info.get("shortName", ticker),
+            "sector": info.get("sector", "N/A"),
+            "industry": info.get("industry", "N/A"),
+            "exchange": info.get("exchange", "N/A"),
+            "currency": info.get("currency", "USD"),
+            "description": info.get("longBusinessSummary", "")[:600],
+            "website": info.get("website", ""),
+            "employees": info.get("fullTimeEmployees"),
+            "country": info.get("country", "N/A"),
+            "price": {
+                "current": current_price,
+                "prev_close": prev_close,
+                "change": round(price_change, 4),
+                "change_pct": round(price_change_pct, 4),
+                "open": i("open"),
+                "day_high": i("dayHigh"),
+                "day_low": i("dayLow"),
+                "week52_high": i("fiftyTwoWeekHigh"),
+                "week52_low": i("fiftyTwoWeekLow"),
+                "avg_volume": i("averageVolume"),
+                "volume": i("volume"),
+                "beta": i("beta"),
+                "dividend_yield": i("dividendYield", 0) * 100 if i("dividendYield") else 0,
+                "eps": i("trailingEps"),
+                "market_cap": market_cap,
+                "enterprise_value": enterprise_value,
+            },
+            "valuation": {
+                "pe_ratio": pe_ratio,
+                "forward_pe": forward_pe,
+                "pb_ratio": pb_ratio,
+                "ps_ratio": ps_ratio,
+                "ev_ebitda": ev_ebitda,
+                "peg_ratio": peg_ratio,
+            },
+            "profitability": {
+                "gross_margin": gross_margin,
+                "operating_margin": op_margin,
+                "net_margin": net_margin,
+                "roe": roe,
+                "roa": roa,
+            },
+            "financial_health": {
+                "current_ratio": current_ratio,
+                "quick_ratio": quick_ratio,
+                "debt_equity": debt_equity,
+                "free_cashflow": fcf,
+                "operating_cashflow": op_cashflow,
+                "cash": cash,
+                "total_debt": total_debt,
+                "total_assets": total_assets,
+                "shareholders_equity": shareholders_equity,
+            },
+            "growth": {
+                "revenue_growth": rev_growth,
+                "earnings_growth": earnings_growth,
+            },
+            "income": {
+                "revenue": revenue,
+                "gross_profit": gross_profit,
+                "operating_income": operating_income,
+                "net_income": net_income,
+                "ebitda": i("ebitda"),
+            },
+            "analyst": {
+                "recommendation": recommendation,
+                "target_mean": target_mean,
+                "target_high": target_high,
+                "target_low": target_low,
+                "num_analysts": num_analysts,
+                "upside_pct": upside,
+            },
+        }
+
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Error fetching fundamentals for {ticker}: {str(e)}")
+
+
+class ThesisRequest(BaseModel):
+    ticker: str
+
+
+@app.post("/investment-thesis")
+def get_investment_thesis(request: ThesisRequest):
+    """Generate a professional sell-side investment thesis using Gemini."""
+    import json
+    import re
+
+    ticker = request.ticker.upper().strip()
+
+    if not model:
+        raise HTTPException(status_code=503, detail="Gemini model not configured. Add GEMINI_API_KEY to .env")
+
+    try:
+        fund = get_fundamentals(ticker)
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Could not fetch fundamentals: {str(e)}")
+
+    p = fund.get("price", {})
+    val = fund.get("valuation", {})
+    prof = fund.get("profitability", {})
+    health = fund.get("financial_health", {})
+    growth = fund.get("growth", {})
+    income = fund.get("income", {})
+    analyst = fund.get("analyst", {})
+
+    def fmt(v, prefix="", suffix="", decimals=2):
+        if v is None:
+            return "N/A"
+        try:
+            return f"{prefix}{float(v):.{decimals}f}{suffix}"
+        except Exception:
+            return str(v)
+
+    def fmt_b(v):
+        """Format as billions."""
+        if v is None:
+            return "N/A"
+        try:
+            return f"${float(v)/1e9:.2f}B"
+        except Exception:
+            return "N/A"
+
+    prompt = f"""You are a senior equity research analyst at a bulge-bracket investment bank (Goldman Sachs, Morgan Stanley, JPMorgan).
+Your task: write a rigorous, data-driven investment research note for {ticker} ({fund.get('name', ticker)}).
+
+STRICTLY use ONLY the numbers provided below. Do NOT invent statistics.
+
+─────────────── COMPANY DATA ───────────────
+Sector / Industry:  {fund.get('sector', 'N/A')} / {fund.get('industry', 'N/A')}
+Country:            {fund.get('country', 'N/A')}
+Employees:          {fund.get('employees', 'N/A')}
+
+─────────────── PRICE & MARKET ───────────────
+Current Price:      ${p.get('current', 0):.2f}
+Day Change:         {fmt(p.get('change'), prefix='$')} ({fmt(p.get('change_pct'), suffix='%')})
+52-Week Range:      ${p.get('week52_low', 0):.2f} – ${p.get('week52_high', 0):.2f}
+Market Cap:         {fmt_b(p.get('market_cap'))}
+Enterprise Value:   {fmt_b(p.get('enterprise_value'))}
+Beta:               {fmt(p.get('beta'))}
+Dividend Yield:     {fmt(p.get('dividend_yield'), suffix='%')}
+EPS (TTM):          {fmt(p.get('eps'), prefix='$')}
+
+─────────────── VALUATION ───────────────
+P/E (TTM):          {fmt(val.get('pe_ratio'))}x
+Forward P/E:        {fmt(val.get('forward_pe'))}x
+P/B:                {fmt(val.get('pb_ratio'))}x
+P/S:                {fmt(val.get('ps_ratio'))}x
+EV/EBITDA:          {fmt(val.get('ev_ebitda'))}x
+PEG:                {fmt(val.get('peg_ratio'))}
+
+─────────────── PROFITABILITY ───────────────
+Gross Margin:       {fmt(prof.get('gross_margin'), suffix='%')}
+Operating Margin:   {fmt(prof.get('operating_margin'), suffix='%')}
+Net Margin:         {fmt(prof.get('net_margin'), suffix='%')}
+ROE:                {fmt(prof.get('roe'), suffix='%')}
+ROA:                {fmt(prof.get('roa'), suffix='%')}
+
+─────────────── FINANCIAL HEALTH ───────────────
+Current Ratio:      {fmt(health.get('current_ratio'))}
+Quick Ratio:        {fmt(health.get('quick_ratio'))}
+Debt / Equity:      {fmt(health.get('debt_equity'))}
+Free Cash Flow:     {fmt_b(health.get('free_cashflow'))}
+Total Cash:         {fmt_b(health.get('cash'))}
+Total Debt:         {fmt_b(health.get('total_debt'))}
+
+─────────────── GROWTH ───────────────
+Revenue Growth (YoY):  {fmt(growth.get('revenue_growth'), suffix='%')}
+Earnings Growth (YoY): {fmt(growth.get('earnings_growth'), suffix='%')}
+
+─────────────── INCOME STATEMENT (annual) ───────────────
+Revenue:            {fmt_b(income.get('revenue'))}
+Gross Profit:       {fmt_b(income.get('gross_profit'))}
+Operating Income:   {fmt_b(income.get('operating_income'))}
+Net Income:         {fmt_b(income.get('net_income'))}
+EBITDA:             {fmt_b(income.get('ebitda'))}
+
+─────────────── WALL STREET CONSENSUS ───────────────
+Recommendation:     {analyst.get('recommendation', 'N/A').upper()}
+Analyst Target (mean): {fmt(analyst.get('target_mean'), prefix='$')}
+  Implied upside:   {fmt(analyst.get('upside_pct'), suffix='%')}
+Target range:       {fmt(analyst.get('target_low'), prefix='$')} – {fmt(analyst.get('target_high'), prefix='$')}
+Number of analysts: {analyst.get('num_analysts', 'N/A')}
+
+─────────────── COMPANY DESCRIPTION ───────────────
+{fund.get('description', 'N/A')}
+
+─────────────────────────────────────────────────────────────
+OUTPUT REQUIREMENTS
+─────────────────────────────────────────────────────────────
+Return a SINGLE valid JSON object (no markdown fences, no extra text) with this exact schema:
+
+{{
+  "rating": "BUY" | "HOLD" | "SELL",
+  "conviction": "High" | "Medium" | "Low",
+  "target_price": <number — your 12-month price target>,
+  "upside_pct": <number — % upside/downside from current price>,
+  "summary": "<2-3 sentence executive summary>",
+  "bull_case": ["<point 1>", "<point 2>", "<point 3>"],
+  "bear_case": ["<point 1>", "<point 2>", "<point 3>"],
+  "key_risks": ["<risk 1>", "<risk 2>", "<risk 3>"],
+  "valuation_comment": "<1-2 sentences on valuation vs peers/history>",
+  "quality_score": <integer 1-10>,
+  "moat_rating": "Wide" | "Narrow" | "None",
+  "catalysts": ["<catalyst 1>", "<catalyst 2>"],
+  "full_thesis": "<4-5 paragraph investment thesis referencing the numbers above>"
+}}
+
+Rules:
+• ONLY use the data I gave you — do not fabricate earnings forecasts or macro data.
+• reference specific numbers from the data provided (e.g. "ROE of X%", "P/E of Yx").
+• Be direct: state clearly why this is a BUY / HOLD / SELL.
+• Avoid generic filler sentences.
+"""
+
+    try:
+        response = model.generate_content(prompt)
+        raw = response.text.strip()
+
+        # Strip markdown code fences if present
+        raw = re.sub(r"^```(?:json)?\s*", "", raw, flags=re.MULTILINE)
+        raw = re.sub(r"\s*```$", "", raw, flags=re.MULTILINE)
+
+        # Extract the JSON object
+        json_match = re.search(r"\{[\s\S]*\}", raw)
+        if not json_match:
+            raise ValueError("No JSON object found in Gemini response")
+
+        thesis = json.loads(json_match.group())
+        thesis["ticker"] = ticker
+        thesis["fundamentals"] = fund
+        return thesis
+
+    except json.JSONDecodeError as je:
+        raise HTTPException(status_code=500, detail=f"Could not parse Gemini JSON response: {je}")
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Thesis generation failed: {str(e)}")
+
+
+@app.get("/quick-price/{ticker}")
+def quick_price(ticker: str):
+    """Fast endpoint for watchlist price updates."""
+    ticker = ticker.upper().strip()
+    try:
+        stock = yf.Ticker(ticker)
+        hist = stock.history(period="2d")
+        if hist.empty or len(hist) < 2:
+            return {"ticker": ticker, "error": "No data"}
+        current = float(hist["Close"].iloc[-1])
+        prev = float(hist["Close"].iloc[-2])
+        change = current - prev
+        change_pct = (change / prev) * 100 if prev else 0
+        return {
+            "ticker": ticker,
+            "price": round(current, 2),
+            "change": round(change, 4),
+            "change_pct": round(change_pct, 4),
+        }
+    except Exception as e:
+        return {"ticker": ticker, "error": str(e)}
+
 
 if __name__ == "__main__":
     import uvicorn
