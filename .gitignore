@@ -39,8 +39,8 @@ ENV/
 *~
 .DS_Store
 
-# Streamlit
-.streamlit/
+# Streamlit — never commit secrets (project config.toml is OK to track)
+**/.streamlit/secrets.toml
 
 # Logs
 *.log

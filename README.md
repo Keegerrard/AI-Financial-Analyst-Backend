@@ -145,6 +145,11 @@ cd FinancePilot
 
 ### Step 2: Install Dependencies
 
+**Recommended (virtual environment):** keeps packages out of your global Python and matches versions the project expects.
+
+- **Windows (PowerShell):** from the repo root, run `.\setup.ps1` (creates `.venv`, installs backend + frontend requirements).
+- **Manual:** `python -m venv .venv`, activate it, then install both `requirements.txt` files as below.
+
 **Backend:**
 ```bash
 cd backend
@@ -156,6 +161,8 @@ pip install -r requirements.txt
 cd frontend
 pip install -r requirements.txt
 ```
+
+After setup, use the same venv for both servers (activate it in each terminal, or call `.venv\Scripts\python.exe` directly).
 
 ### Step 3: Configure API Keys
 
